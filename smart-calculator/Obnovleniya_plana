@@ -28,3 +28,40 @@
   1. HTML/CSS/JS страница (один файл)
   2. Прокси на Cloudflare Workers (бесплатно, 100k запросов/день)
   3. Обновить прошивку ESP32 (она уже готова)
+
+  ==========================================================================================================================================================================
+
+  Созданные файлы
+
+  smart-calculator/web/
+  ├── index.html        # Веб-приложение (готово к использованию)
+  ├── proxy-worker.js   # Код для Cloudflare Workers
+  └── README.md         # Инструкция по настройке
+
+  Что нужно сделать тебе
+
+  1. Получить Gemini API ключ
+
+  - Зайди на https://aistudio.google.com/app/apikey
+  - Создай ключ (бесплатно, 15 запросов/день)
+
+  2. Создать Cloudflare Worker
+
+  - https://dash.cloudflare.com → Workers → Create Worker
+  - Вставь код из proxy-worker.js
+  - Добавь переменную GEMINI_API_KEY с твоим ключом
+  - Получишь URL типа https://smart-calc-proxy.твой-логин.workers.dev
+
+  3. Разместить на GitHub Pages
+
+  - Создай репозиторий на GitHub
+  - Загрузи index.html
+  - Включи Pages в настройках
+  - Сайт будет на https://твой-логин.github.io/smart-calculator/
+
+  4. Использовать
+
+  1. Подключись к WiFi "SmartCalc" от ESP32
+  2. Открой сайт
+  3. В настройках укажи URL Worker'а
+  4. Делай фото и получай решения
