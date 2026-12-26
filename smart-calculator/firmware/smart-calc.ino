@@ -2,11 +2,14 @@
  * Smart Calculator - ESP32-CAM Firmware
  *
  * Функции:
- * - WiFi точка доступа
+ * - WiFi точка доступа "SmartCalc"
  * - Захват фото с камеры
  * - HTTP сервер для передачи фото на iPhone
- * - Режим обычного калькулятора
- * - Вывод на TFT дисплей
+ * - Режим обычного калькулятора с матричной клавиатурой
+ * - Вывод на TFT дисплей ST7735
+ *
+ * ВАЖНО: Используется ESP32-CAM AI-Thinker
+ * Дисплей подключается через SPI с учетом занятых пинов камеры
  */
 
 #include <WiFi.h>
@@ -16,10 +19,12 @@
 #include <TFT_eSPI.h>
 
 // ========== КОНФИГУРАЦИЯ WIFI ==========
+// ESP32 всегда создаёт точку доступа для подключения iPhone
 const char* AP_SSID = "SmartCalc";
 const char* AP_PASSWORD = "12345678";
 
 // ========== ПИНЫ ESP32-CAM AI-THINKER ==========
+// Камера использует фиксированные пины - не менять!
 #define PWDN_GPIO_NUM     32
 #define RESET_GPIO_NUM    -1
 #define XCLK_GPIO_NUM      0
@@ -39,14 +44,27 @@ const char* AP_PASSWORD = "12345678";
 #define PCLK_GPIO_NUM     22
 
 // ========== ПИНЫ ДИСПЛЕЯ TFT ST7735 ==========
-#define TFT_CS    15
-#define TFT_DC    2
-#define TFT_RST   4
-#define TFT_MOSI  23
-#define TFT_SCLK  18
+// Используем свободные пины ESP32-CAM:
+// GPIO 12, 14 - свободны (HSPI)
+// GPIO 15 - свободен (можно использовать с осторожностью)
+// GPIO 13 - свободен
+//
+// ВНИМАНИЕ: Настройте TFT_eSPI User_Setup.h:
+// #define TFT_MISO 12
+// #define TFT_MOSI 13
+// #define TFT_SCLK 14
+// #define TFT_CS   15
+// #define TFT_DC   2
+// #define TFT_RST  4
 
-// ========== ПИНЫ КЛАВИАТУРЫ ==========
-#define MODE_BUTTON 13  // Кнопка переключения режимов
+// ========== ПИНЫ МАТРИЧНОЙ КЛАВИАТУРЫ 4x4 ==========
+// Используем свободные пины (не занятые камерой и SPI)
+#define KEYPAD_R1 33   // Строки
+#define KEYPAD_R2 32   // (32 занят PWDN, используем альтернативы)
+// Альтернатива: использовать GPIO 0, 2 (с осторожностью)
+// Для упрощения используем одну кнопку режима
+
+#define MODE_BUTTON 12  // Кнопка переключения режимов
 
 // ========== ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ==========
 WebServer server(80);
@@ -61,6 +79,13 @@ Mode currentMode = MODE_AI;
 String lastSolution = "";
 bool newSolutionAvailable = false;
 
+// Состояние калькулятора
+String calcDisplay = "0";
+String calcMemory = "";
+double calcResult = 0;
+bool calcNewNumber = true;
+char calcOperation = 0;
+
 // ========== ПРОТОТИПЫ ФУНКЦИЙ ==========
 void initCamera();
 void initDisplay();
@@ -72,7 +97,8 @@ void handleRoot();
 void displayCalculator();
 void displayAI();
 void displayWaiting();
-String capturePhoto();
+void processCalculatorKey(char key);
+void updateCalculatorDisplay();
 
 // ========== SETUP ==========
 void setup() {
@@ -103,6 +129,8 @@ void loop() {
     currentMode = (currentMode == MODE_CALCULATOR) ? MODE_AI : MODE_CALCULATOR;
 
     if (currentMode == MODE_CALCULATOR) {
+      calcDisplay = "0";
+      calcNewNumber = true;
       displayCalculator();
     } else {
       if (newSolutionAvailable) {
@@ -115,8 +143,156 @@ void loop() {
   }
   lastButtonState = buttonState;
 
-  // Обработка клавиатуры калькулятора (TODO)
-  // if (currentMode == MODE_CALCULATOR) { ... }
+  // Обработка клавиатуры калькулятора
+  if (currentMode == MODE_CALCULATOR) {
+    char key = readKeypad();
+    if (key != 0) {
+      processCalculatorKey(key);
+      delay(200); // Debounce
+    }
+  }
+}
+
+// ========== ЧТЕНИЕ МАТРИЧНОЙ КЛАВИАТУРЫ ==========
+// Для полноценной клавиатуры 4x4 подключите к GPIO 33,32,13,12 (строки) и 14,15,2,4 (столбцы)
+// Здесь упрощённая версия с Serial вводом для тестирования
+
+char readKeypad() {
+  // Проверяем Serial ввод для тестирования
+  if (Serial.available()) {
+    char c = Serial.read();
+    // Принимаем цифры, операции, = и C
+    if ((c >= '0' && c <= '9') || c == '+' || c == '-' ||
+        c == '*' || c == '/' || c == '=' || c == 'C' || c == 'c' || c == '.') {
+      if (c == 'c') c = 'C';
+      return c;
+    }
+  }
+
+  // TODO: Добавьте чтение реальной клавиатуры при наличии
+  // Пример для матричной клавиатуры 4x4:
+  /*
+  for (int r = 0; r < 4; r++) {
+    digitalWrite(rowPins[r], LOW);
+    for (int c = 0; c < 4; c++) {
+      if (digitalRead(colPins[c]) == LOW) {
+        digitalWrite(rowPins[r], HIGH);
+        return keymap[r][c];
+      }
+    }
+    digitalWrite(rowPins[r], HIGH);
+  }
+  */
+
+  return 0;
+}
+
+// ========== ЛОГИКА КАЛЬКУЛЯТОРА ==========
+void processCalculatorKey(char key) {
+  if (key >= '0' && key <= '9') {
+    // Ввод цифры
+    if (calcNewNumber) {
+      calcDisplay = String(key);
+      calcNewNumber = false;
+    } else {
+      if (calcDisplay.length() < 12) {
+        calcDisplay += key;
+      }
+    }
+  } else if (key == '.') {
+    // Десятичная точка
+    if (calcNewNumber) {
+      calcDisplay = "0.";
+      calcNewNumber = false;
+    } else if (calcDisplay.indexOf('.') == -1) {
+      calcDisplay += ".";
+    }
+  } else if (key == 'C') {
+    // Очистка
+    calcDisplay = "0";
+    calcMemory = "";
+    calcResult = 0;
+    calcOperation = 0;
+    calcNewNumber = true;
+  } else if (key == '+' || key == '-' || key == '*' || key == '/') {
+    // Операция
+    if (calcOperation != 0 && !calcNewNumber) {
+      // Выполняем предыдущую операцию
+      double current = calcDisplay.toDouble();
+      switch (calcOperation) {
+        case '+': calcResult += current; break;
+        case '-': calcResult -= current; break;
+        case '*': calcResult *= current; break;
+        case '/':
+          if (current != 0) calcResult /= current;
+          else calcDisplay = "Error";
+          break;
+      }
+      calcDisplay = String(calcResult, 8);
+      // Убираем лишние нули
+      calcDisplay.trim();
+    } else {
+      calcResult = calcDisplay.toDouble();
+    }
+    calcOperation = key;
+    calcMemory = String(calcResult, 0) + " " + String(key);
+    calcNewNumber = true;
+  } else if (key == '=') {
+    // Равно
+    if (calcOperation != 0) {
+      double current = calcDisplay.toDouble();
+      switch (calcOperation) {
+        case '+': calcResult += current; break;
+        case '-': calcResult -= current; break;
+        case '*': calcResult *= current; break;
+        case '/':
+          if (current != 0) calcResult /= current;
+          else { calcDisplay = "Error"; calcOperation = 0; return; }
+          break;
+      }
+      calcDisplay = String(calcResult, 8);
+      // Форматируем вывод
+      if (calcDisplay.length() > 12) {
+        calcDisplay = String(calcResult, 6);
+      }
+    }
+    calcOperation = 0;
+    calcMemory = "";
+    calcNewNumber = true;
+  }
+
+  updateCalculatorDisplay();
+}
+
+void updateCalculatorDisplay() {
+  tft.fillScreen(TFT_BLACK);
+
+  // Заголовок
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.setCursor(5, 5);
+  tft.print("CALCULATOR");
+
+  // Память/операция
+  if (calcMemory.length() > 0) {
+    tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+    tft.setCursor(5, 25);
+    tft.print(calcMemory);
+  }
+
+  // Основной дисплей
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(5, 50);
+
+  // Выравнивание по правому краю
+  String displayText = calcDisplay;
+  if (displayText.length() > 10) {
+    displayText = displayText.substring(0, 10);
+  }
+  int xPos = 150 - (displayText.length() * 12);
+  tft.setCursor(xPos, 50);
+  tft.print(displayText);
 }
 
 // ========== ИНИЦИАЛИЗАЦИЯ КАМЕРЫ ==========
@@ -151,6 +327,13 @@ void initCamera() {
   esp_err_t err = esp_camera_init(&config);
   if (err != ESP_OK) {
     Serial.printf("Camera init failed: 0x%x", err);
+    tft.fillScreen(TFT_BLACK);
+    tft.setTextColor(TFT_RED, TFT_BLACK);
+    tft.setCursor(5, 50);
+    tft.print("Camera Error!");
+    tft.setCursor(5, 70);
+    tft.printf("Code: 0x%x", err);
+    // Продолжаем работу без камеры
     return;
   }
 
@@ -176,19 +359,35 @@ void initDisplay() {
 
 // ========== ИНИЦИАЛИЗАЦИЯ WIFI ==========
 void initWiFi() {
+  // Создаём точку доступа для подключения iPhone
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextSize(1);
+  tft.setCursor(10, 10);
+  tft.println("Creating WiFi AP...");
+  tft.setCursor(10, 30);
+  tft.print("SSID: ");
+  tft.println(AP_SSID);
+  tft.setCursor(10, 45);
+  tft.print("Pass: ");
+  tft.println(AP_PASSWORD);
+
+  Serial.println("Starting Access Point...");
+  Serial.printf("SSID: %s\n", AP_SSID);
+  Serial.printf("Password: %s\n", AP_PASSWORD);
+
   WiFi.softAP(AP_SSID, AP_PASSWORD);
 
   IPAddress IP = WiFi.softAPIP();
   Serial.print("AP IP address: ");
   Serial.println(IP);
 
-  tft.fillScreen(TFT_BLACK);
-  tft.setTextSize(1);
-  tft.setCursor(10, 10);
-  tft.println("WiFi: SmartCalc");
-  tft.setCursor(10, 25);
+  tft.setCursor(10, 70);
   tft.print("IP: ");
   tft.println(IP);
+  tft.setTextColor(TFT_GREEN, TFT_BLACK);
+  tft.setCursor(10, 100);
+  tft.println("Ready!");
+
   delay(2000);
 }
 
@@ -254,6 +453,7 @@ void handleCapture() {
 
   if (!fb) {
     server.send(500, "text/plain", "Camera capture failed");
+    Serial.println("Camera capture failed");
     return;
   }
 
@@ -266,6 +466,7 @@ void handleCapture() {
   client.write(fb->buf, fb->len);
 
   esp_camera_fb_return(fb);
+  Serial.println("Photo captured and sent");
 }
 
 void handleSolution() {
@@ -287,13 +488,7 @@ void handleSolution() {
 // ========== ФУНКЦИИ ДИСПЛЕЯ ==========
 
 void displayCalculator() {
-  tft.fillScreen(TFT_BLACK);
-  tft.setTextSize(2);
-  tft.setCursor(10, 10);
-  tft.println("CALCULATOR");
-  tft.setTextSize(1);
-  tft.setCursor(10, 40);
-  tft.println("Use keypad");
+  updateCalculatorDisplay();
 }
 
 void displayAI() {
@@ -347,9 +542,10 @@ void displayWaiting() {
 
   tft.setTextColor(TFT_YELLOW, TFT_BLACK);
   tft.setCursor(5, 80);
-  tft.println("Connect to WiFi:");
+  tft.println("WiFi: SmartCalc");
   tft.setCursor(5, 95);
-  tft.println("SmartCalc");
-  tft.setCursor(5, 110);
   tft.println("Pass: 12345678");
+  tft.setCursor(5, 115);
+  tft.print("IP: ");
+  tft.println(WiFi.softAPIP());
 }

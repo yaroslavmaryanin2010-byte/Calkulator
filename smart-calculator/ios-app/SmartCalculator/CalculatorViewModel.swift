@@ -11,21 +11,53 @@ class CalculatorViewModel: ObservableObject {
     @Published var solution: String?
     @Published var isLoading = false
     @Published var errorMessage: String?
-
-    // MARK: - Configuration
-    private let esp32BaseURL = "http://192.168.4.1"
-    private let claudeAPIKey: String? = nil // TODO: добавить ключ
+    @Published var discoveredDevices: [ESP32Device] = []
+    @Published var isScanning = false
+    @Published var selectedDevice: ESP32Device? {
+        didSet {
+            if let device = selectedDevice {
+                checkConnection()
+            }
+        }
+    }
 
     // MARK: - Network Manager
     private let networkManager = NetworkManager()
 
     init() {
+        networkManager.loadSavedDevice()
+        selectedDevice = networkManager.selectedDevice
         checkConnection()
     }
 
-    // MARK: - Public Methods
+    // MARK: - Device Discovery
+
+    func scanForDevices() {
+        isScanning = true
+        discoveredDevices = []
+
+        networkManager.scanNetwork { [weak self] devices in
+            DispatchQueue.main.async {
+                self?.discoveredDevices = devices
+                self?.isScanning = false
+            }
+        }
+    }
+
+    func selectDevice(_ device: ESP32Device) {
+        selectedDevice = device
+        networkManager.setSelectedDevice(device)
+        isConnected = true
+    }
+
+    // MARK: - Connection
 
     func checkConnection() {
+        guard selectedDevice != nil else {
+            isConnected = false
+            return
+        }
+
         networkManager.checkESP32Connection { [weak self] result in
             DispatchQueue.main.async {
                 switch result {
@@ -38,7 +70,14 @@ class CalculatorViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Photo & AI
+
     func capturePhoto() {
+        guard selectedDevice != nil else {
+            errorMessage = "Сначала выберите устройство"
+            return
+        }
+
         isLoading = true
         errorMessage = nil
 
@@ -64,7 +103,7 @@ class CalculatorViewModel: ObservableObject {
 
         isLoading = true
 
-        networkManager.sendImageToClaude(image) { [weak self] result in
+        networkManager.sendImageToGemini(image) { [weak self] result in
             DispatchQueue.main.async {
                 self?.isLoading = false
 
