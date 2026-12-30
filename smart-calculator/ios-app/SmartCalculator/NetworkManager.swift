@@ -1,5 +1,5 @@
 // NetworkManager.swift
-// Сетевые запросы
+// Новая логика: iPhone = прокси для ESP32 → AI
 
 import Foundation
 import UIKit
@@ -37,6 +37,11 @@ class NetworkManager: ObservableObject {
     private let scanTimeout: TimeInterval = 2.0
     private let requestTimeout: TimeInterval = 10.0
     private let totalScanTimeout: TimeInterval = 15.0
+    private let pollInterval: TimeInterval = 1.0  // Опрос ESP32 каждую секунду
+
+    // MARK: - Polling
+    private var pollTimer: Timer?
+    private var isPolling = false
 
     // MARK: - Device Selection
 
@@ -53,6 +58,97 @@ class NetworkManager: ObservableObject {
         }
     }
 
+    // MARK: - Polling for Photo Ready
+
+    /// Запуск опроса ESP32 на предмет готовности фото
+    func startPollingForCapture(
+        onPhotoReady: @escaping (String) -> Void,
+        onError: @escaping (String) -> Void
+    ) {
+        guard !isPolling else { return }
+        isPolling = true
+
+        pollTimer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) { [weak self] _ in
+            self?.checkCaptureReady(onPhotoReady: onPhotoReady, onError: onError)
+        }
+
+        // Сразу проверяем
+        checkCaptureReady(onPhotoReady: onPhotoReady, onError: onError)
+    }
+
+    func stopPolling() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        isPolling = false
+    }
+
+    private func checkCaptureReady(
+        onPhotoReady: @escaping (String) -> Void,
+        onError: @escaping (String) -> Void
+    ) {
+        let ip = selectedDevice?.ip ?? savedIP
+        guard !ip.isEmpty,
+              let url = URL(string: "http://\(ip)/capture_ready") else {
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 2.0
+        request.httpMethod = "GET"
+
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            guard let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let ready = json["ready"] as? Bool,
+                  ready else {
+                return
+            }
+
+            // Фото готово! Забираем
+            DispatchQueue.main.async {
+                self.stopPolling()
+                self.fetchCapturedPhoto(onPhotoReady: onPhotoReady, onError: onError)
+            }
+        }.resume()
+    }
+
+    private func fetchCapturedPhoto(
+        onPhotoReady: @escaping (String) -> Void,
+        onError: @escaping (String) -> Void
+    ) {
+        let ip = selectedDevice?.ip ?? savedIP
+        guard let url = URL(string: "http://\(ip)/get_capture") else {
+            onError("Invalid URL")
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = requestTimeout
+
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            if let error = error {
+                DispatchQueue.main.async {
+                    onError(error.localizedDescription)
+                }
+                return
+            }
+
+            guard let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let base64Image = json["image"] as? String else {
+                DispatchQueue.main.async {
+                    onError("Invalid response")
+                }
+                return
+            }
+
+            // Отправляем в AI
+            DispatchQueue.main.async {
+                onPhotoReady(base64Image)
+            }
+        }.resume()
+    }
+
     // MARK: - Network Scanning
 
     func scanNetwork(completion: @escaping ([ESP32Device]) -> Void) {
@@ -61,7 +157,6 @@ class NetworkManager: ObservableObject {
             self.discoveredDevices = []
         }
 
-        // Получаем свой IP для определения подсети
         guard let localIP = getLocalIPAddress() else {
             DispatchQueue.main.async {
                 self.isScanning = false
@@ -82,11 +177,9 @@ class NetworkManager: ObservableObject {
         let baseIP = "\(subnet[0]).\(subnet[1]).\(subnet[2])"
         var foundDevices: [ESP32Device] = []
 
-        // Используем DispatchQueue для параллельного сканирования
         let scannerQueue = DispatchQueue(label: "com.smartcalc.scanner", qos: .userInitiated, attributes: .concurrent)
         let group = DispatchGroup()
 
-        // Таймер для ограничения общего времени сканирования
         let deadline = DispatchTime.now() + totalScanTimeout
         var cancelled = false
 
@@ -94,15 +187,13 @@ class NetworkManager: ObservableObject {
             cancelled = true
         }
 
-        // Сканируем все IP параллельно с ограничением одновременных запросов
-        let semaphore = DispatchSemaphore(value: 20) // Максимум 20 одновременных запросов
+        let semaphore = DispatchSemaphore(value: 20)
 
         for i in 1...254 {
             if cancelled { break }
 
             let ip = "\(baseIP).\(i)"
 
-            // Пропускаем свой IP
             if ip == localIP { continue }
 
             group.enter()
@@ -129,7 +220,6 @@ class NetworkManager: ObservableObject {
             }
         }
 
-        // Ждём завершения всех проверок или таймаута
         group.notify(queue: .main) {
             self.isScanning = false
             completion(self.discoveredDevices)
@@ -173,7 +263,7 @@ class NetworkManager: ObservableObject {
 
             if addrFamily == UInt8(AF_INET) {
                 let name = String(cString: interface.ifa_name)
-                if name == "en0" { // WiFi
+                if name == "en0" {
                     var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                     getnameinfo(interface.ifa_addr, socklen_t(interface.ifa_addr.pointee.sa_len),
                                 &hostname, socklen_t(hostname.count),
@@ -234,14 +324,20 @@ class NetworkManager: ObservableObject {
         }.resume()
     }
 
-    func capturePhotoFromESP32(completion: @escaping (Result<UIImage, Error>) -> Void) {
-        guard let url = URL(string: "\(esp32BaseURL)/capture") else {
+    /// Отправка URL прокси на ESP32 (чтобы ESP32 знал куда отправлять)
+    func configureESP32(proxyURL: String, completion: @escaping (Result<Void, Error>) -> Void) {
+        guard let url = URL(string: "\(esp32BaseURL)/config") else {
             completion(.failure(NetworkError.invalidURL))
             return
         }
 
         var request = URLRequest(url: url)
-        request.timeoutInterval = requestTimeout * 2 // Больше времени на захват фото
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = requestTimeout
+
+        let body = ["proxy_url": proxyURL]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         URLSession.shared.dataTask(with: request) { data, response, error in
             if let error = error {
@@ -249,30 +345,17 @@ class NetworkManager: ObservableObject {
                 return
             }
 
-            guard let httpResponse = response as? HTTPURLResponse else {
-                completion(.failure(NetworkError.invalidResponse))
+            guard let httpResponse = response as? HTTPURLResponse,
+                  httpResponse.statusCode == 200 else {
+                completion(.failure(NetworkError.sendFailed))
                 return
             }
 
-            guard httpResponse.statusCode == 200 else {
-                completion(.failure(NetworkError.httpError(httpResponse.statusCode)))
-                return
-            }
-
-            guard let data = data, !data.isEmpty else {
-                completion(.failure(NetworkError.noData))
-                return
-            }
-
-            guard let image = UIImage(data: data) else {
-                completion(.failure(NetworkError.invalidImageData))
-                return
-            }
-
-            completion(.success(image))
+            completion(.success(()))
         }.resume()
     }
 
+    /// Отправка решения обратно на ESP32
     func sendSolutionToESP32(_ solution: String, completion: @escaping (Result<Void, Error>) -> Void) {
         guard let url = URL(string: "\(esp32BaseURL)/solution") else {
             completion(.failure(NetworkError.invalidURL))
@@ -306,7 +389,8 @@ class NetworkManager: ObservableObject {
 
     // MARK: - Gemini API (через прокси)
 
-    func sendImageToGemini(_ image: UIImage, completion: @escaping (Result<String, Error>) -> Void) {
+    /// Отправка base64 изображения в Gemini
+    func sendBase64ToGemini(_ base64Image: String, completion: @escaping (Result<String, Error>) -> Void) {
         guard !geminiProxyURL.isEmpty else {
             completion(.failure(NetworkError.missingProxyURL))
             return
@@ -317,22 +401,6 @@ class NetworkManager: ObservableObject {
             return
         }
 
-        // Конвертируем изображение в base64 с проверкой размера
-        guard let imageData = image.jpegData(compressionQuality: 0.8) else {
-            completion(.failure(NetworkError.invalidImageData))
-            return
-        }
-
-        // Проверяем размер (максимум 10MB)
-        let maxImageSize = 10 * 1024 * 1024
-        if imageData.count > maxImageSize {
-            completion(.failure(NetworkError.imageTooLarge))
-            return
-        }
-
-        let base64Image = imageData.base64EncodedString()
-
-        // Формируем запрос для Gemini через прокси
         let requestBody: [String: Any] = [
             "image": base64Image,
             "prompt": """
@@ -351,7 +419,7 @@ class NetworkManager: ObservableObject {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = requestTimeout * 3 // AI может отвечать долго
+        request.timeoutInterval = requestTimeout * 3
 
         do {
             request.httpBody = try JSONSerialization.data(withJSONObject: requestBody)
@@ -376,7 +444,6 @@ class NetworkManager: ObservableObject {
                 return
             }
 
-            // Парсим ответ
             do {
                 guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     completion(.failure(NetworkError.invalidResponse))
@@ -414,6 +481,7 @@ enum NetworkError: LocalizedError {
     case serverError(Int)
     case httpError(Int)
     case imageTooLarge
+    case notConfigured
 
     var errorDescription: String? {
         switch self {
@@ -445,6 +513,8 @@ enum NetworkError: LocalizedError {
             return "Ошибка HTTP: \(code)"
         case .imageTooLarge:
             return "Изображение слишком большое (максимум 10MB)"
+        case .notConfigured:
+            return "ESP32 не настроен"
         }
     }
 }

@@ -1,27 +1,29 @@
 /*
  * Smart Calculator - ESP32-CAM Firmware
  *
- * Функции:
- * - WiFi точка доступа "SmartCalc"
- * - Захват фото с камеры
- * - HTTP сервер для передачи фото на iPhone
- * - Режим обычного калькулятора с матричной клавиатурой
- * - Вывод на TFT дисплей ST7735
+ * НОВАЯ ЛОГИКА:
+ * - Кнопка на калькуляторе инициирует фото
+ * - ESP32 делает фото и отправляет на iPhone
+ * - iPhone передаёт в AI и возвращает решение
+ * - Решение отображается на TFT дисплее
  *
- * ВАЖНО: Используется ESP32-CAM AI-Thinker
- * Дисплей подключается через SPI с учетом занятых пинов камеры
+ * Железо: ESP32-CAM AI-Thinker + TFT ST7735
  */
 
 #include <WiFi.h>
 #include <WebServer.h>
+#include <HTTPClient.h>
 #include <esp_camera.h>
 #include <SPI.h>
 #include <TFT_eSPI.h>
 
 // ========== КОНФИГУРАЦИЯ WIFI ==========
-// ESP32 всегда создаёт точку доступа для подключения iPhone
 const char* AP_SSID = "SmartCalc";
 const char* AP_PASSWORD = "12345678";
+
+// ========== КНОПКИ ==========
+#define CAPTURE_BUTTON 12   // Кнопка фото (основная)
+#define MODE_BUTTON 33      // Кнопка переключения режимов
 
 // ========== ПИНЫ ESP32-CAM AI-THINKER ==========
 // Камера использует фиксированные пины - не менять!
@@ -43,29 +45,6 @@ const char* AP_PASSWORD = "12345678";
 #define HREF_GPIO_NUM     23
 #define PCLK_GPIO_NUM     22
 
-// ========== ПИНЫ ДИСПЛЕЯ TFT ST7735 ==========
-// Используем свободные пины ESP32-CAM:
-// GPIO 12, 14 - свободны (HSPI)
-// GPIO 15 - свободен (можно использовать с осторожностью)
-// GPIO 13 - свободен
-//
-// ВНИМАНИЕ: Настройте TFT_eSPI User_Setup.h:
-// #define TFT_MISO 12
-// #define TFT_MOSI 13
-// #define TFT_SCLK 14
-// #define TFT_CS   15
-// #define TFT_DC   2
-// #define TFT_RST  4
-
-// ========== ПИНЫ МАТРИЧНОЙ КЛАВИАТУРЫ 4x4 ==========
-// Используем свободные пины (не занятые камерой и SPI)
-#define KEYPAD_R1 33   // Строки
-#define KEYPAD_R2 32   // (32 занят PWDN, используем альтернативы)
-// Альтернатива: использовать GPIO 0, 2 (с осторожностью)
-// Для упрощения используем одну кнопку режима
-
-#define MODE_BUTTON 12  // Кнопка переключения режимов
-
 // ========== ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ==========
 WebServer server(80);
 TFT_eSPI tft = TFT_eSPI();
@@ -86,6 +65,15 @@ double calcResult = 0;
 bool calcNewNumber = true;
 char calcOperation = 0;
 
+// iPhone endpoint (будет обновлён при подключении)
+String iphoneIP = "";
+String proxyURL = "";  // URL прокси для Gemini
+
+// Состояние захвата
+bool isCapturing = false;
+unsigned long captureStartTime = 0;
+String capturedImageBase64 = "";
+
 // ========== ПРОТОТИПЫ ФУНКЦИЙ ==========
 void initCamera();
 void initDisplay();
@@ -93,19 +81,25 @@ void initWiFi();
 void initWebServer();
 void handleCapture();
 void handleSolution();
-void handleRoot();
+void handleStatus();
+void handleConfig();
 void displayCalculator();
 void displayAI();
 void displayWaiting();
+void displayCapturing();
+void displaySending();
 void processCalculatorKey(char key);
 void updateCalculatorDisplay();
+void captureAndSendToAI();
+String encodeImageToBase64(camera_fb_t* fb);
 
 // ========== SETUP ==========
 void setup() {
   Serial.begin(115200);
   Serial.println("Smart Calculator starting...");
 
-  // Инициализация кнопки режима
+  // Инициализация кнопок
+  pinMode(CAPTURE_BUTTON, INPUT_PULLUP);
   pinMode(MODE_BUTTON, INPUT_PULLUP);
 
   initDisplay();
@@ -121,11 +115,11 @@ void setup() {
 void loop() {
   server.handleClient();
 
-  // Проверка переключения режима
-  static bool lastButtonState = HIGH;
-  bool buttonState = digitalRead(MODE_BUTTON);
+  // Кнопка переключения режима
+  static bool lastModeButtonState = HIGH;
+  bool modeButtonState = digitalRead(MODE_BUTTON);
 
-  if (lastButtonState == HIGH && buttonState == LOW) {
+  if (lastModeButtonState == HIGH && modeButtonState == LOW) {
     currentMode = (currentMode == MODE_CALCULATOR) ? MODE_AI : MODE_CALCULATOR;
 
     if (currentMode == MODE_CALCULATOR) {
@@ -141,56 +135,194 @@ void loop() {
     }
     delay(300); // Debounce
   }
-  lastButtonState = buttonState;
+  lastModeButtonState = modeButtonState;
+
+  // Кнопка захвата фото (только в AI режиме)
+  if (currentMode == MODE_AI && !isCapturing) {
+    static bool lastCaptureButtonState = HIGH;
+    bool captureButtonState = digitalRead(CAPTURE_BUTTON);
+
+    if (lastCaptureButtonState == HIGH && captureButtonState == LOW) {
+      Serial.println("Capture button pressed!");
+      captureAndSendToAI();
+      delay(300); // Debounce
+    }
+    lastCaptureButtonState = captureButtonState;
+  }
 
   // Обработка клавиатуры калькулятора
   if (currentMode == MODE_CALCULATOR) {
     char key = readKeypad();
     if (key != 0) {
       processCalculatorKey(key);
-      delay(200); // Debounce
+      delay(200);
     }
   }
 }
 
 // ========== ЧТЕНИЕ МАТРИЧНОЙ КЛАВИАТУРЫ ==========
-// Для полноценной клавиатуры 4x4 подключите к GPIO 33,32,13,12 (строки) и 14,15,2,4 (столбцы)
-// Здесь упрощённая версия с Serial вводом для тестирования
-
 char readKeypad() {
-  // Проверяем Serial ввод для тестирования
   if (Serial.available()) {
     char c = Serial.read();
-    // Принимаем цифры, операции, = и C
     if ((c >= '0' && c <= '9') || c == '+' || c == '-' ||
         c == '*' || c == '/' || c == '=' || c == 'C' || c == 'c' || c == '.') {
       if (c == 'c') c = 'C';
       return c;
     }
   }
-
-  // TODO: Добавьте чтение реальной клавиатуры при наличии
-  // Пример для матричной клавиатуры 4x4:
-  /*
-  for (int r = 0; r < 4; r++) {
-    digitalWrite(rowPins[r], LOW);
-    for (int c = 0; c < 4; c++) {
-      if (digitalRead(colPins[c]) == LOW) {
-        digitalWrite(rowPins[r], HIGH);
-        return keymap[r][c];
-      }
-    }
-    digitalWrite(rowPins[r], HIGH);
-  }
-  */
-
   return 0;
+}
+
+// ========== ОСНОВНАЯ ФУНКЦИЯ: ЗАХВАТ И ОТПРАВКА В AI ==========
+void captureAndSendToAI() {
+  if (proxyURL.isEmpty()) {
+    tft.fillScreen(TFT_BLACK);
+    tft.setTextColor(TFT_RED, TFT_BLACK);
+    tft.setCursor(5, 50);
+    tft.print("No proxy URL!");
+    tft.setCursor(5, 70);
+    tft.print("Configure in app");
+    delay(2000);
+    displayWaiting();
+    return;
+  }
+
+  isCapturing = true;
+  displayCapturing();
+
+  // 1. Захват фото
+  Serial.println("Capturing photo...");
+  camera_fb_t* fb = esp_camera_fb_get();
+
+  if (!fb) {
+    Serial.println("Camera capture failed");
+    tft.fillScreen(TFT_BLACK);
+    tft.setTextColor(TFT_RED, TFT_BLACK);
+    tft.setCursor(5, 50);
+    tft.print("Camera error!");
+    isCapturing = false;
+    delay(2000);
+    displayWaiting();
+    return;
+  }
+
+  Serial.printf("Photo captured: %d bytes\n", fb->len);
+
+  // 2. Конвертация в base64
+  Serial.println("Encoding to base64...");
+  capturedImageBase64 = encodeImageToBase64(fb);
+  esp_camera_fb_return(fb);
+
+  if (capturedImageBase64.isEmpty()) {
+    Serial.println("Base64 encoding failed");
+    tft.fillScreen(TFT_BLACK);
+    tft.setTextColor(TFT_RED, TFT_BLACK);
+    tft.setCursor(5, 50);
+    tft.print("Encoding error!");
+    isCapturing = false;
+    delay(2000);
+    displayWaiting();
+    return;
+  }
+
+  Serial.printf("Base64 size: %d bytes\n", capturedImageBase64.length());
+
+  // 3. Отправка на iPhone -> прокси -> Gemini
+  displaySending();
+  Serial.println("Sending to AI...");
+
+  // Ищем подключенный iPhone в сети
+  if (iphoneIP.isEmpty()) {
+    // iPhone должен быть подключен к нашей точке доступа
+    // Получаем список клиентов WiFi AP
+    wifi_sta_list_t stationList;
+    tcpip_adapter_sta_list_t adapterList;
+
+    esp_wifi_ap_get_sta_list(&stationList);
+    tcpip_adapter_get_sta_list(&stationList, &adapterList);
+
+    if (adapterList.num > 0) {
+      // Берём первый подключенный клиент (iPhone)
+      struct in_addr ip = adapterList.sta[0].ip;
+      iphoneIP = inet_ntoa(ip);
+      Serial.printf("Found iPhone at: %s\n", iphoneIP.c_str());
+    }
+  }
+
+  // Если iPhone не найден, пробуем отправить напрямую на прокси
+  // (iPhone в этом случае не нужен - ESP32 сам отправляет)
+  sendDirectlyToProxy();
+
+  isCapturing = false;
+}
+
+// ========== ПРЯМАЯ ОТПРАВКА В ПРОКСИ (БЕЗ IPHONE) ==========
+void sendDirectlyToProxy() {
+  // Внимание: ESP32 должен быть подключен к WiFi с интернетом!
+  // В режиме AP (точка доступа) интернета нет.
+  // Поэтому используем iPhone как прокси.
+
+  // Альтернатива: ESP32 подключается к WiFi с интернетом
+  // и отправляет напрямую. Но тогда iPhone не в сети ESP32.
+
+  // Для текущей архитектуры:
+  // iPhone подписался на /capture_event и ждёт
+  // ESP32 сохраняет фото и уведомляет iPhone
+  // iPhone забирает фото и отправляет в AI
+
+  Serial.println("Photo ready for iPhone pickup");
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_GREEN, TFT_BLACK);
+  tft.setCursor(5, 5);
+  tft.println("Photo captured!");
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(5, 30);
+  tft.println("Waiting for");
+  tft.setCursor(5, 45);
+  tft.println("iPhone...");
+
+  // Фото будет забрано через /get_capture endpoint
+}
+
+// ========== BASE64 КОДИРОВАНИЕ ==========
+String encodeImageToBase64(camera_fb_t* fb) {
+  static const char* base64_chars =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+  String result = "";
+  result.reserve(4 * ((fb->len + 2) / 3));
+
+  size_t i = 0;
+  uint8_t* data = fb->buf;
+
+  while (i < fb->len) {
+    uint32_t octet_a = i < fb->len ? data[i++] : 0;
+    uint32_t octet_b = i < fb->len ? data[i++] : 0;
+    uint32_t octet_c = i < fb->len ? data[i++] : 0;
+
+    uint32_t triple = (octet_a << 16) + (octet_b << 8) + octet_c;
+
+    result += base64_chars[(triple >> 18) & 0x3F];
+    result += base64_chars[(triple >> 12) & 0x3F];
+    result += base64_chars[(triple >> 6) & 0x3F];
+    result += base64_chars[triple & 0x3F];
+  }
+
+  // Добавляем padding
+  int mod = fb->len % 3;
+  if (mod == 1) {
+    result[result.length() - 1] = '=';
+    result[result.length() - 2] = '=';
+  } else if (mod == 2) {
+    result[result.length() - 1] = '=';
+  }
+
+  return result;
 }
 
 // ========== ЛОГИКА КАЛЬКУЛЯТОРА ==========
 void processCalculatorKey(char key) {
   if (key >= '0' && key <= '9') {
-    // Ввод цифры
     if (calcNewNumber) {
       calcDisplay = String(key);
       calcNewNumber = false;
@@ -200,7 +332,6 @@ void processCalculatorKey(char key) {
       }
     }
   } else if (key == '.') {
-    // Десятичная точка
     if (calcNewNumber) {
       calcDisplay = "0.";
       calcNewNumber = false;
@@ -208,16 +339,13 @@ void processCalculatorKey(char key) {
       calcDisplay += ".";
     }
   } else if (key == 'C') {
-    // Очистка
     calcDisplay = "0";
     calcMemory = "";
     calcResult = 0;
     calcOperation = 0;
     calcNewNumber = true;
   } else if (key == '+' || key == '-' || key == '*' || key == '/') {
-    // Операция
     if (calcOperation != 0 && !calcNewNumber) {
-      // Выполняем предыдущую операцию
       double current = calcDisplay.toDouble();
       switch (calcOperation) {
         case '+': calcResult += current; break;
@@ -229,7 +357,6 @@ void processCalculatorKey(char key) {
           break;
       }
       calcDisplay = String(calcResult, 8);
-      // Убираем лишние нули
       calcDisplay.trim();
     } else {
       calcResult = calcDisplay.toDouble();
@@ -238,7 +365,6 @@ void processCalculatorKey(char key) {
     calcMemory = String(calcResult, 0) + " " + String(key);
     calcNewNumber = true;
   } else if (key == '=') {
-    // Равно
     if (calcOperation != 0) {
       double current = calcDisplay.toDouble();
       switch (calcOperation) {
@@ -251,7 +377,6 @@ void processCalculatorKey(char key) {
           break;
       }
       calcDisplay = String(calcResult, 8);
-      // Форматируем вывод
       if (calcDisplay.length() > 12) {
         calcDisplay = String(calcResult, 6);
       }
@@ -267,25 +392,20 @@ void processCalculatorKey(char key) {
 void updateCalculatorDisplay() {
   tft.fillScreen(TFT_BLACK);
 
-  // Заголовок
   tft.setTextSize(1);
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
   tft.setCursor(5, 5);
   tft.print("CALCULATOR");
 
-  // Память/операция
   if (calcMemory.length() > 0) {
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
     tft.setCursor(5, 25);
     tft.print(calcMemory);
   }
 
-  // Основной дисплей
   tft.setTextSize(2);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft.setCursor(5, 50);
 
-  // Выравнивание по правому краю
   String displayText = calcDisplay;
   if (displayText.length() > 10) {
     displayText = displayText.substring(0, 10);
@@ -319,9 +439,8 @@ void initCamera() {
   config.xclk_freq_hz = 20000000;
   config.pixel_format = PIXFORMAT_JPEG;
 
-  // Качество и размер
-  config.frame_size = FRAMESIZE_VGA;  // 640x480
-  config.jpeg_quality = 10;           // 0-63, меньше = лучше
+  config.frame_size = FRAMESIZE_VGA;
+  config.jpeg_quality = 10;
   config.fb_count = 2;
 
   esp_err_t err = esp_camera_init(&config);
@@ -333,7 +452,6 @@ void initCamera() {
     tft.print("Camera Error!");
     tft.setCursor(5, 70);
     tft.printf("Code: 0x%x", err);
-    // Продолжаем работу без камеры
     return;
   }
 
@@ -343,7 +461,7 @@ void initCamera() {
 // ========== ИНИЦИАЛИЗАЦИЯ ДИСПЛЕЯ ==========
 void initDisplay() {
   tft.init();
-  tft.setRotation(1);  // Горизонтальная ориентация
+  tft.setRotation(1);
   tft.fillScreen(TFT_BLACK);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.setTextSize(2);
@@ -359,7 +477,6 @@ void initDisplay() {
 
 // ========== ИНИЦИАЛИЗАЦИЯ WIFI ==========
 void initWiFi() {
-  // Создаём точку доступа для подключения iPhone
   tft.fillScreen(TFT_BLACK);
   tft.setTextSize(1);
   tft.setCursor(10, 10);
@@ -393,21 +510,37 @@ void initWiFi() {
 
 // ========== ИНИЦИАЛИЗАЦИЯ HTTP СЕРВЕРА ==========
 void initWebServer() {
-  // Главная страница - информация
-  server.on("/", HTTP_GET, handleRoot);
+  // Статус устройства
+  server.on("/status", HTTP_GET, handleStatus);
 
-  // Получить фото с камеры
-  server.on("/capture", HTTP_GET, handleCapture);
+  // Конфигурация (iPhone отправляет URL прокси)
+  server.on("/config", HTTP_POST, handleConfig);
+
+  // Получить захваченное фото (iPhone забирает)
+  server.on("/get_capture", HTTP_GET, []() {
+    if (capturedImageBase64.isEmpty()) {
+      server.send(404, "application/json", "{\"error\":\"No photo captured\"}");
+      return;
+    }
+
+    String json = "{\"image\":\"" + capturedImageBase64 + "\"}";
+    server.send(200, "application/json", json);
+
+    // Очищаем после отправки
+    capturedImageBase64 = "";
+  });
 
   // Получить решение от iPhone
   server.on("/solution", HTTP_POST, handleSolution);
 
-  // Статус устройства
-  server.on("/status", HTTP_GET, []() {
-    String json = "{\"mode\":\"" + String(currentMode == MODE_CALCULATOR ? "calc" : "ai") +
-                  "\",\"solution\":\"" + lastSolution + "\"}";
+  // Проверка готовности фото
+  server.on("/capture_ready", HTTP_GET, []() {
+    String json = "{\"ready\":" + String(capturedImageBase64.isEmpty() ? "false" : "true") + "}";
     server.send(200, "application/json", json);
   });
+
+  // Старый endpoint для совместимости
+  server.on("/capture", HTTP_GET, handleCapture);
 
   server.begin();
   Serial.println("HTTP server started");
@@ -415,45 +548,41 @@ void initWebServer() {
 
 // ========== ОБРАБОТЧИКИ HTTP ==========
 
-void handleRoot() {
-  String html = R"(
-<!DOCTYPE html>
-<html>
-<head>
-  <title>Smart Calculator</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <style>
-    body { font-family: Arial; margin: 20px; background: #1a1a2e; color: white; }
-    .btn { padding: 15px 30px; font-size: 18px; margin: 10px;
-           background: #4CAF50; color: white; border: none; border-radius: 8px; }
-    .capture { background: #2196F3; }
-    img { max-width: 100%; border-radius: 8px; }
-    #photo { display: none; }
-  </style>
-</head>
-<body>
-  <h1>Smart Calculator</h1>
-  <p>ESP32-CAM Control Panel</p>
-  <button class="btn capture" onclick="capture()">Capture Photo</button>
-  <div id="photo"><img id="img"></div>
-  <script>
-    function capture() {
-      document.getElementById('img').src = '/capture?' + Date.now();
-      document.getElementById('photo').style.display = 'block';
+void handleStatus() {
+  String json = "{\"mode\":\"" + String(currentMode == MODE_CALCULATOR ? "calc" : "ai") +
+                "\",\"solution\":\"" + lastSolution + "\"" +
+                ",\"capture_ready\":" + String(capturedImageBase64.isEmpty() ? "false" : "true") +
+                ",\"proxy_configured\":" + String(proxyURL.isEmpty() ? "false" : "true") + "}";
+  server.send(200, "application/json", json);
+}
+
+void handleConfig() {
+  if (server.hasArg("plain")) {
+    String body = server.arg("plain");
+
+    // Парсим JSON вручную (можно использовать ArduinoJson)
+    int proxyIndex = body.indexOf("\"proxy_url\"");
+    if (proxyIndex != -1) {
+      int startQuote = body.indexOf("\"", proxyIndex + 12);
+      int endQuote = body.indexOf("\"", startQuote + 1);
+      if (startQuote != -1 && endQuote != -1) {
+        proxyURL = body.substring(startQuote + 1, endQuote);
+        Serial.println("Proxy URL configured: " + proxyURL);
+      }
     }
-  </script>
-</body>
-</html>
-)";
-  server.send(200, "text/html", html);
+
+    server.send(200, "application/json", "{\"status\":\"ok\"}");
+  } else {
+    server.send(400, "text/plain", "No data");
+  }
 }
 
 void handleCapture() {
+  // Старый метод - для веб-интерфейса
   camera_fb_t* fb = esp_camera_fb_get();
 
   if (!fb) {
     server.send(500, "text/plain", "Camera capture failed");
-    Serial.println("Camera capture failed");
     return;
   }
 
@@ -461,12 +590,10 @@ void handleCapture() {
   server.sendHeader("Content-Length", String(fb->len));
   server.sendHeader("Connection", "close");
 
-  // Отправка бинарных данных
   WiFiClient client = server.client();
   client.write(fb->buf, fb->len);
 
   esp_camera_fb_return(fb);
-  Serial.println("Photo captured and sent");
 }
 
 void handleSolution() {
@@ -500,7 +627,6 @@ void displayAI() {
 
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
 
-  // Разбиваем текст на строки для дисплея
   int y = 25;
   int lineHeight = 12;
   String line = "";
@@ -514,7 +640,7 @@ void displayAI() {
       y += lineHeight;
       line = "";
 
-      if (y > 150) break; // Не выходим за экран
+      if (y > 150) break;
 
       if (c == '\n') continue;
     }
@@ -535,17 +661,51 @@ void displayWaiting() {
   tft.println("AI MODE");
 
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft.setCursor(5, 30);
-  tft.println("Waiting for");
-  tft.setCursor(5, 45);
-  tft.println("photo capture...");
+  tft.setCursor(5, 25);
+  tft.println("Press button to");
+  tft.setCursor(5, 40);
+  tft.println("capture photo");
 
   tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-  tft.setCursor(5, 80);
+  tft.setCursor(5, 70);
   tft.println("WiFi: SmartCalc");
-  tft.setCursor(5, 95);
+  tft.setCursor(5, 85);
   tft.println("Pass: 12345678");
-  tft.setCursor(5, 115);
+  tft.setCursor(5, 105);
   tft.print("IP: ");
   tft.println(WiFi.softAPIP());
+
+  if (proxyURL.isEmpty()) {
+    tft.setTextColor(TFT_RED, TFT_BLACK);
+    tft.setCursor(5, 125);
+    tft.println("Config needed!");
+  } else {
+    tft.setTextColor(TFT_GREEN, TFT_BLACK);
+    tft.setCursor(5, 125);
+    tft.println("Ready!");
+  }
+}
+
+void displayCapturing() {
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.setCursor(30, 50);
+  tft.println("CAPTURING...");
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(40, 80);
+  tft.println("Please wait");
+}
+
+void displaySending() {
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_BLUE, TFT_BLACK);
+  tft.setCursor(20, 50);
+  tft.println("SENDING...");
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(25, 80);
+  tft.println("AI is thinking");
 }

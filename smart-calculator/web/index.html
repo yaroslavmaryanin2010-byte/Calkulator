@@ -186,6 +186,14 @@
       font-size: 14px;
     }
 
+    .success {
+      background: rgba(68,255,68,0.2);
+      color: #6bff6b;
+      padding: 12px;
+      border-radius: 8px;
+      font-size: 14px;
+    }
+
     .settings-toggle {
       position: fixed;
       top: 20px;
@@ -262,18 +270,58 @@
     .btn-group .btn {
       flex: 1;
     }
+
+    .instructions {
+      background: rgba(102, 126, 234, 0.1);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 20px;
+    }
+
+    .instructions h3 {
+      margin-bottom: 12px;
+      color: #667eea;
+    }
+
+    .instructions ol {
+      padding-left: 20px;
+    }
+
+    .instructions li {
+      margin-bottom: 8px;
+      color: #ccc;
+    }
+
+    .pulse {
+      animation: pulse 2s infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.5; }
+    }
   </style>
 </head>
 <body>
   <div class="container">
     <header>
       <h1>📐 Smart Calculator</h1>
-      <p class="subtitle">Решение задач по фото с AI</p>
+      <p class="subtitle">Нажмите кнопку на калькуляторе для фото</p>
     </header>
 
     <div class="status-bar">
       <div class="status-dot" id="statusDot"></div>
-      <span class="status-text" id="statusText">Не подключено</span>
+      <span class="status-text" id="statusText">Проверка подключения...</span>
+    </div>
+
+    <div class="instructions" id="instructions">
+      <h3>📋 Инструкция</h3>
+      <ol>
+        <li>Подключитесь к WiFi <strong>"SmartCalc"</strong> (пароль: 12345678)</li>
+        <li>Настройте URL прокси в настройках ⚙️</li>
+        <li>Нажмите <strong>кнопку на калькуляторе</strong></li>
+        <li>Решение появится на дисплее устройства</li>
+      </ol>
     </div>
 
     <div class="card">
@@ -282,16 +330,13 @@
           <svg viewBox="0 0 24 24" fill="currentColor">
             <path d="M12 15.2c1.8 0 3.2-1.4 3.2-3.2s-1.4-3.2-3.2-3.2-3.2 1.4-3.2 3.2 1.4 3.2 3.2 3.2zm9-8h-3.2l-1.8-2H8l-1.8 2H3c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2v-10c0-1.1-.9-2-2-2zm0 12H3v-10h4.1l1.8-2h6.2l1.8 2H21v10z"/>
           </svg>
-          <p>Нажмите "Сделать фото"</p>
+          <p class="pulse">Ожидание фото с калькулятора...</p>
         </div>
         <img id="capturedPhoto" style="display: none;">
       </div>
 
-      <button class="btn btn-primary" id="captureBtn" onclick="capturePhoto()">
-        📸 Сделать фото
-      </button>
-
-      <div id="errorArea" style="display: none; margin-top: 12px;"></div>
+      <div id="errorArea" style="display: none;"></div>
+      <div id="successArea" style="display: none;"></div>
     </div>
 
     <div class="card solution-area">
@@ -326,7 +371,7 @@
       </div>
 
       <div class="form-group">
-        <label>URL прокси-сервера</label>
+        <label>URL прокси-сервера (Gemini)</label>
         <input type="text" id="proxyURL" placeholder="https://your-worker.workers.dev">
       </div>
 
@@ -351,70 +396,101 @@
     // ========== СОСТОЯНИЕ ==========
     let currentPhoto = null;
     let currentSolution = null;
+    let isPolling = false;
+    let pollInterval = null;
 
-    // ========== ФУНКЦИИ ==========
+    // ========== ОСНОВНЫЕ ФУНКЦИИ ==========
 
-    function checkConnection() {
-      const dot = document.getElementById('statusDot');
-      const text = document.getElementById('statusText');
+    /**
+     * Запуск опроса ESP32 на предмет готовности фото
+     */
+    function startPolling() {
+      if (isPolling) return;
+      isPolling = true;
 
-      fetch(`http://${CONFIG.esp32IP}/status`, {
-        method: 'GET',
-        mode: 'cors'
-      })
-      .then(res => {
-        if (res.ok) {
-          dot.classList.add('connected');
-          text.textContent = 'ESP32 подключена';
-          return res.json();
+      console.log('Starting polling for capture...');
+
+      pollInterval = setInterval(async () => {
+        try {
+          const response = await fetch(`http://${CONFIG.esp32IP}/capture_ready`, {
+            method: 'GET',
+            mode: 'cors'
+          });
+
+          if (!response.ok) return;
+
+          const data = await response.json();
+
+          if (data.ready) {
+            console.log('Photo is ready!');
+            stopPolling();
+            await fetchCapturedPhoto();
+          }
+        } catch (error) {
+          // Игнорируем ошибки опроса
         }
-        throw new Error('Ошибка подключения');
-      })
-      .catch(() => {
-        dot.classList.remove('connected');
-        text.textContent = 'Не подключено к ESP32';
-      });
+      }, 1000);  // Опрос каждую секунду
     }
 
-    async function capturePhoto() {
-      const btn = document.getElementById('captureBtn');
-      const photo = document.getElementById('capturedPhoto');
+    function stopPolling() {
+      if (pollInterval) {
+        clearInterval(pollInterval);
+        pollInterval = null;
+      }
+      isPolling = false;
+    }
+
+    /**
+     * Получение захваченного фото с ESP32
+     */
+    async function fetchCapturedPhoto() {
       const placeholder = document.getElementById('placeholder');
+      const photo = document.getElementById('capturedPhoto');
       const errorArea = document.getElementById('errorArea');
 
-      btn.disabled = true;
-      btn.innerHTML = '⏳ Загрузка...';
-      errorArea.style.display = 'none';
+      placeholder.innerHTML = '<div class="loading"><div class="spinner"></div><span>Получение фото...</span></div>';
 
       try {
-        // Добавляем timestamp для обхода кэша
-        const url = `http://${CONFIG.esp32IP}/capture?t=${Date.now()}`;
+        const response = await fetch(`http://${CONFIG.esp32IP}/get_capture`, {
+          method: 'GET',
+          mode: 'cors'
+        });
 
-        const response = await fetch(url, { mode: 'cors' });
-        if (!response.ok) throw new Error('Ошибка захвата фото');
+        if (!response.ok) {
+          throw new Error('Ошибка получения фото');
+        }
 
-        const blob = await response.blob();
-        currentPhoto = blob;
+        const data = await response.json();
 
-        const imageUrl = URL.createObjectURL(blob);
-        photo.src = imageUrl;
+        if (!data.image) {
+          throw new Error('Нет данных изображения');
+        }
+
+        // Декодируем base64
+        const imageData = 'data:image/jpeg;base64,' + data.image;
+        currentPhoto = data.image;
+
+        photo.src = imageData;
         photo.style.display = 'block';
         placeholder.style.display = 'none';
 
-        // Автоматически отправляем в AI
-        solveWithAI();
+        // Отправляем в AI
+        await solveWithAI(data.image);
 
       } catch (error) {
-        errorArea.innerHTML = `<div class="error">❌ ${escapeHtml(error.message)}. Проверьте подключение к WiFi "SmartCalc"</div>`;
+        errorArea.innerHTML = `<div class="error">❌ ${escapeHtml(error.message)}</div>`;
         errorArea.style.display = 'block';
-      }
+        placeholder.innerHTML = '<p class="pulse">Ожидание фото с калькулятора...</p>';
 
-      btn.disabled = false;
-      btn.innerHTML = '📸 Сделать фото';
+        // Перезапускаем опрос
+        setTimeout(startPolling, 2000);
+      }
     }
 
-    async function solveWithAI() {
-      if (!currentPhoto) return;
+    /**
+     * Отправка изображения в AI через прокси
+     */
+    async function solveWithAI(base64Image) {
       if (!CONFIG.proxyURL) {
         showError('Сначала укажите URL прокси в настройках ⚙️');
         return;
@@ -424,22 +500,19 @@
       const content = document.getElementById('solutionContent');
       const sendBtn = document.getElementById('sendBtn');
       const errorArea = document.getElementById('errorArea');
+      const successArea = document.getElementById('successArea');
 
       loading.style.display = 'block';
       content.innerHTML = '';
       errorArea.style.display = 'none';
+      successArea.style.display = 'none';
 
       try {
-        // Конвертируем фото в base64
-        const base64 = await blobToBase64(currentPhoto);
-        const base64Data = base64.split(',')[1];
-
-        // Отправляем через прокси в Gemini
         const response = await fetch(CONFIG.proxyURL, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            image: base64Data,
+            image: base64Image,
             prompt: 'Реши задачу на этом изображении. Отметь дано, решение и ответ. Отвечай на русском языке.'
           })
         });
@@ -452,9 +525,11 @@
         const data = await response.json();
         currentSolution = data.solution;
 
-        // Безопасный вывод решения (textContent вместо innerHTML)
         content.innerHTML = `<div class="solution-text">${formatSolution(escapeHtml(currentSolution))}</div>`;
         sendBtn.style.display = 'block';
+
+        // Автоматически отправляем на ESP32
+        await sendToESP32();
 
       } catch (error) {
         showError(`❌ ${escapeHtml(error.message)}`);
@@ -463,12 +538,18 @@
       loading.style.display = 'none';
     }
 
+    /**
+     * Отправка решения обратно на ESP32
+     */
     async function sendToESP32() {
       if (!currentSolution) return;
 
-      const btn = document.getElementById('sendBtn');
-      btn.disabled = true;
-      btn.innerHTML = '⏳ Отправка...';
+      const sendBtn = document.getElementById('sendBtn');
+      const successArea = document.getElementById('successArea');
+      const errorArea = document.getElementById('errorArea');
+
+      sendBtn.disabled = true;
+      sendBtn.innerHTML = '⏳ Отправка...';
 
       try {
         const response = await fetch(`http://${CONFIG.esp32IP}/solution`, {
@@ -478,35 +559,40 @@
         });
 
         if (response.ok) {
-          btn.innerHTML = '✅ Отправлено!';
+          successArea.innerHTML = '<div class="success">✅ Решение отправлено на калькулятор!</div>';
+          successArea.style.display = 'block';
+          errorArea.style.display = 'none';
+
+          sendBtn.innerHTML = '✅ Отправлено!';
           setTimeout(() => {
-            btn.innerHTML = '📤 Отправить на калькулятор';
-            btn.disabled = false;
-          }, 2000);
+            sendBtn.innerHTML = '📤 Отправить на калькулятор';
+            sendBtn.disabled = false;
+
+            // Сброс для следующего фото
+            currentPhoto = null;
+            currentSolution = null;
+            document.getElementById('capturedPhoto').style.display = 'none';
+            document.getElementById('placeholder').style.display = 'block';
+            document.getElementById('placeholder').innerHTML = '<p class="pulse">Ожидание фото с калькулятора...</p>';
+            document.getElementById('solutionContent').innerHTML = '<p style="color: #666;">Здесь появится решение</p>';
+            sendBtn.style.display = 'none';
+            successArea.style.display = 'none';
+
+            // Перезапускаем опрос
+            startPolling();
+          }, 3000);
         } else {
           throw new Error('Ошибка отправки');
         }
       } catch (error) {
         showError(escapeHtml(error.message));
-        btn.innerHTML = '📤 Отправить на калькулятор';
-        btn.disabled = false;
+        sendBtn.innerHTML = '📤 Отправить на калькулятор';
+        sendBtn.disabled = false;
       }
     }
 
     // ========== ВСПОМОГАТЕЛЬНЫЕ ==========
 
-    function blobToBase64(blob) {
-      return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(reader.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(blob);
-      });
-    }
-
-    /**
-     * Безопасное экранирование HTML для защиты от XSS
-     */
     function escapeHtml(text) {
       if (!text) return '';
       const div = document.createElement('div');
@@ -514,10 +600,6 @@
       return div.innerHTML;
     }
 
-    /**
-     * Форматирование решения с безопасным выделением заголовков
-     * Входной текст уже должен быть экранирован через escapeHtml
-     */
     function formatSolution(text) {
       return text
         .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
@@ -535,20 +617,54 @@
       document.getElementById('settingsModal').classList.toggle('open');
     }
 
-    function saveSettings() {
+    async function saveSettings() {
       CONFIG.esp32IP = document.getElementById('esp32IP').value;
       CONFIG.proxyURL = document.getElementById('proxyURL').value;
 
       localStorage.setItem('esp32IP', CONFIG.esp32IP);
       localStorage.setItem('proxyURL', CONFIG.proxyURL);
 
+      // Отправляем конфигурацию на ESP32
+      try {
+        await fetch(`http://${CONFIG.esp32IP}/config`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ proxy_url: CONFIG.proxyURL })
+        });
+      } catch (e) {
+        console.log('Could not send config to ESP32');
+      }
+
       toggleSettings();
       checkConnection();
     }
 
+    async function checkConnection() {
+      const dot = document.getElementById('statusDot');
+      const text = document.getElementById('statusText');
+
+      try {
+        const response = await fetch(`http://${CONFIG.esp32IP}/status`, {
+          method: 'GET',
+          mode: 'cors'
+        });
+
+        if (response.ok) {
+          dot.classList.add('connected');
+          text.textContent = 'ESP32 подключена';
+
+          // Запускаем опрос
+          startPolling();
+          return;
+        }
+      } catch (e) {}
+
+      dot.classList.remove('connected');
+      text.textContent = 'Не подключено к ESP32';
+    }
+
     // ========== ИНИЦИАЛИЗАЦИЯ ==========
 
-    // Проверяем подключение при загрузке и каждые 5 секунд
     checkConnection();
     setInterval(checkConnection, 5000);
   </script>

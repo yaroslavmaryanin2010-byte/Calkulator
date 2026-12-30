@@ -1,5 +1,5 @@
 // ContentView.swift
-// Главный экран приложения
+// Главный экран приложения - iPhone как прокси для ESP32
 
 import SwiftUI
 
@@ -19,16 +19,23 @@ struct ContentView: View {
                     onTap: { showingDevicePicker = true }
                 )
 
+                // Статус
+                StatusView(
+                    message: viewModel.statusMessage,
+                    isWaiting: viewModel.isWaitingForPhoto,
+                    isLoading: viewModel.isLoading
+                )
+
                 // Изображение с камеры
                 if let image = viewModel.capturedImage {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFit()
-                        .frame(maxHeight: 300)
+                        .frame(maxHeight: 250)
                         .cornerRadius(12)
                         .padding()
                 } else {
-                    PlaceholderImageView()
+                    WaitingForPhotoView()
                 }
 
                 // Ошибка
@@ -45,10 +52,9 @@ struct ContentView: View {
 
                 // Кнопки управления
                 ControlButtonsView(
-                    onCapture: { viewModel.capturePhoto() },
+                    onManualCapture: { viewModel.manualCapture() },
                     onSend: { viewModel.sendSolutionToESP32() },
                     isLoading: viewModel.isLoading,
-                    hasImage: viewModel.capturedImage != nil,
                     hasSolution: viewModel.solution != nil
                 )
             }
@@ -65,7 +71,71 @@ struct ContentView: View {
                 DevicePickerSheet(viewModel: viewModel)
             }
             .padding()
+            .onAppear {
+                if viewModel.isConnected {
+                    viewModel.startListeningForPhoto()
+                }
+            }
         }
+    }
+}
+
+// MARK: - Status View
+
+struct StatusView: View {
+    let message: String
+    let isWaiting: Bool
+    let isLoading: Bool
+
+    var body: some View {
+        HStack {
+            if isLoading {
+                ProgressView()
+                    .progressViewStyle(CircularProgressViewStyle())
+            } else if isWaiting {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .foregroundColor(.green)
+            } else {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundColor(.blue)
+            }
+
+            Text(message)
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+        }
+        .padding()
+        .background(Color.gray.opacity(0.1))
+        .cornerRadius(12)
+        .padding(.horizontal)
+    }
+}
+
+// MARK: - Waiting for Photo View
+
+struct WaitingForPhotoView: View {
+    var body: some View {
+        VStack {
+            Image(systemName: "camera.fill")
+                .font(.system(size: 60))
+                .foregroundColor(.gray)
+
+            Text("Нажмите кнопку на калькуляторе")
+                .font(.headline)
+                .foregroundColor(.secondary)
+
+            Text("для захвата фото")
+                .font(.subheadline)
+                .foregroundColor(.gray)
+
+            ProgressView()
+                .padding(.top, 10)
+        }
+        .frame(height: 200)
+        .frame(maxWidth: .infinity)
+        .background(Color.gray.opacity(0.1))
+        .cornerRadius(12)
+        .padding()
     }
 }
 
@@ -127,7 +197,6 @@ struct DevicePickerSheet: View {
     var body: some View {
         NavigationView {
             List {
-                // Найденные устройства
                 Section(header: Text("Найденные устройства")) {
                     if viewModel.discoveredDevices.isEmpty && !viewModel.isScanning {
                         Text("Устройства не найдены")
@@ -142,10 +211,9 @@ struct DevicePickerSheet: View {
                     }
                 }
 
-                // Ручной ввод
                 Section(header: Text("Ввести IP вручную")) {
                     HStack {
-                        TextField("192.168.1.100", text: $manualIP)
+                        TextField("192.168.4.1", text: $manualIP)
                             .keyboardType(.decimalPad)
                             .autocapitalization(.none)
 
@@ -160,7 +228,6 @@ struct DevicePickerSheet: View {
                     }
                 }
 
-                // Ранее использованные
                 if !savedIP.isEmpty {
                     Section(header: Text("Недавние")) {
                         Button(action: {
@@ -225,26 +292,7 @@ struct DeviceRow: View {
     }
 }
 
-// MARK: - Subviews
-
-struct PlaceholderImageView: View {
-    var body: some View {
-        VStack {
-            Image(systemName: "camera.fill")
-                .font(.system(size: 60))
-                .foregroundColor(.gray)
-
-            Text("Нажмите для фото")
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-        }
-        .frame(height: 200)
-        .frame(maxWidth: .infinity)
-        .background(Color.gray.opacity(0.1))
-        .cornerRadius(12)
-        .padding()
-    }
-}
+// MARK: - Solution View
 
 struct SolutionView: View {
     let solution: String
@@ -260,7 +308,7 @@ struct SolutionView: View {
                     .font(.body)
                     .padding()
             }
-            .frame(maxHeight: 200)
+            .frame(maxHeight: 180)
             .background(Color.gray.opacity(0.1))
             .cornerRadius(12)
         }
@@ -268,33 +316,36 @@ struct SolutionView: View {
     }
 }
 
+// MARK: - Control Buttons View
+
 struct ControlButtonsView: View {
-    let onCapture: () -> Void
+    let onManualCapture: () -> Void
     let onSend: () -> Void
     let isLoading: Bool
-    let hasImage: Bool
     let hasSolution: Bool
 
     var body: some View {
         HStack(spacing: 20) {
-            Button(action: onCapture) {
+            // Ручной захват (для тестирования)
+            Button(action: onManualCapture) {
                 HStack {
                     if isLoading {
                         ProgressView()
                             .progressViewStyle(CircularProgressViewStyle(tint: .white))
                     } else {
-                        Image(systemName: "camera")
+                        Image(systemName: "camera.aperture")
                     }
-                    Text("Фото")
+                    Text("Тест фото")
                 }
                 .frame(maxWidth: .infinity)
                 .padding()
-                .background(Color.blue)
+                .background(Color.orange)
                 .foregroundColor(.white)
                 .cornerRadius(12)
             }
             .disabled(isLoading)
 
+            // Отправить решение
             Button(action: onSend) {
                 HStack {
                     Image(systemName: "paperplane.fill")
@@ -311,6 +362,8 @@ struct ControlButtonsView: View {
         .padding()
     }
 }
+
+// MARK: - Error View
 
 struct ErrorView: View {
     let message: String
@@ -329,6 +382,8 @@ struct ErrorView: View {
         .padding(.horizontal)
     }
 }
+
+// MARK: - Settings View
 
 struct SettingsView: View {
     @ObservedObject var viewModel: CalculatorViewModel
@@ -355,10 +410,23 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
+
+                Section(header: Text("Инструкция")) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("1. Подключитесь к WiFi 'SmartCalc'")
+                        Text("2. Выберите устройство в приложении")
+                        Text("3. Нажмите кнопку на калькуляторе")
+                        Text("4. Решение появится на дисплее")
+                    }
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                }
             }
             .navigationTitle("Настройки")
             .toolbar {
                 Button("Готово") {
+                    // Отправляем конфигурацию на ESP32
+                    viewModel.configureESP32Proxy()
                     dismiss()
                 }
             }
